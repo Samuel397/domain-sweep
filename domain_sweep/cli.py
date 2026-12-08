@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import click
@@ -9,10 +10,12 @@ import click
 from domain_sweep import store
 from domain_sweep.config import Config, load_config
 from domain_sweep.models import DiscoveryResult, RootDomain, SourceResult
+from domain_sweep.normalize import to_registrable
 from domain_sweep.pipeline import discover_domains
+from domain_sweep.ratelimit import HostLimiter
 from domain_sweep.sources.crtsh import crtsh_discover
 from domain_sweep.sources.dnstwist_gen import DnstwistGen
-from domain_sweep.sources.whoisxml import WhoisxmlDiscovery
+from domain_sweep.sources.whoisxml import WhoisxmlDiscovery, whoisxml_subdomains
 from domain_sweep.subdomains import enumerate_subdomains
 from domain_sweep.verify import check_registration, resolve_dns
 
@@ -136,3 +139,49 @@ def enum_cmd(domain, db, run_id, subfinder, wordlist):
     click.echo(f"{len(subs)} subdomain(s) for {domain} saved to run {run_id}")
     for s in subs:
         click.echo(f"{s.host:40} {','.join(s.ips)}  [{s.source}]")
+
+
+@main.command("subsearch")
+@click.argument("keyword")
+@click.option("--out", "out", type=click.Choice(["json"]), default=None)
+@click.option("--out-path", type=click.Path(path_type=Path), default=None)
+def subsearch_cmd(keyword, out, out_path):
+    """WhoisXML SUBDOMAIN search (paid, ~10 credits): hostnames whose subdomain label contains KEYWORD."""
+    cfg = load_config()
+    res = asyncio.run(whoisxml_subdomains(cfg, keyword))
+    hosts = [c.host for c in res.candidates]
+
+    async def _resolve_all():
+        limiter = HostLimiter(cfg.per_host_rate, cfg.per_host_concurrency)
+
+        async def one(h):
+            return h, await limiter.run("dns", lambda h=h: resolve_dns(h))
+
+        return await asyncio.gather(*[one(h) for h in hosts]) if hosts else []
+
+    rows = sorted(
+        (
+            {"host": h, "resolves": info.resolves, "a": info.a, "root": to_registrable(h)}
+            for h, info in asyncio.run(_resolve_all())
+        ),
+        key=lambda r: r["host"],
+    )
+    click.echo(f"{'HOST':48} {'DNS':5} ROOT")
+    for r in rows:
+        click.echo(f"{r['host']:48} {'yes' if r['resolves'] else 'no':5} {r['root'] or '?'}")
+    click.echo(f"{len(hosts)} subdomain host(s)")
+    if res.hit.error:
+        click.echo(f"source {res.hit.source}: ERROR {res.hit.error}", err=True)
+    if res.hit.truncated:
+        click.secho(
+            "\n*** RESULTADO TRUNCADO / INCOMPLETO *** "
+            f"fonte: {res.hit.source}. Pode haver subdominios nao listados.",
+            fg="red", bold=True,
+        )
+    if out:
+        path = out_path or Path(f"subsearch_{keyword}.json")
+        path.write_text(
+            json.dumps({"keyword": keyword, "hosts": rows}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        click.echo(f"exported to {path}")

@@ -118,3 +118,25 @@ def test_enum_run_id_domain_not_in_run_shows_friendly_error(monkeypatch, tmp_pat
     assert not isinstance(r.exception, KeyError)
     conn = store.init_db(db)
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1  # nothing silently created
+
+
+def test_subsearch_lists_subdomain_hosts(monkeypatch):
+    from domain_sweep.models import Candidate, SourceHit, SourceResult
+
+    async def fake_sub(cfg, keyword):
+        assert keyword == "consultabeneficio"
+        return SourceResult(
+            [Candidate("consultabeneficio.cvmm001.com", "whoisxml-sub")],
+            SourceHit("whoisxml-sub", 1, truncated=False),
+        )
+
+    async def fake_dns(host):
+        return DnsInfo(True, a=["1.2.3.4"])
+
+    monkeypatch.setattr(cli, "whoisxml_subdomains", fake_sub)
+    monkeypatch.setattr(cli, "resolve_dns", fake_dns)
+    r = CliRunner().invoke(cli.main, ["subsearch", "consultabeneficio"])
+    assert r.exit_code == 0, r.output
+    assert "consultabeneficio.cvmm001.com" in r.output
+    assert "cvmm001.com" in r.output  # eTLD+1 shown as ROOT
+    assert "1 subdomain host(s)" in r.output

@@ -65,3 +65,19 @@ async def test_http_error_does_not_raise(monkeypatch):
     res = await whoisxml.WhoisxmlDiscovery(_cfg()).discover("x")
     assert res.candidates == []
     assert res.hit.truncated is True and res.hit.error
+
+
+async def test_subdomain_search_queries_subdomains_field(monkeypatch):
+    import json as _json
+    captured = {}
+
+    def handler(req):
+        captured["body"] = _json.loads(req.content)
+        return httpx.Response(200, json={"subdomainsList": ["consultabeneficio.cvmm001.com", "a.b.com"]})
+
+    _inject(monkeypatch, handler)
+    res = await whoisxml.whoisxml_subdomains(_cfg(), "consultabeneficio")
+    assert [c.host for c in res.candidates] == ["consultabeneficio.cvmm001.com", "a.b.com"]
+    assert captured["body"]["subdomains"]["include"] == ["*consultabeneficio*"]
+    assert "domains" not in captured["body"]
+    assert res.hit.source == "whoisxml-sub" and res.hit.truncated is False
