@@ -156,3 +156,70 @@ async def test_enumerate_survives_enrichment_failure(fakes, monkeypatch):
     monkeypatch.setattr(subdomains, "hackertarget_subdomains", enrichment.hackertarget_subdomains)
     out = await subdomains.enumerate_subdomains("x.com", cfg)
     assert sorted(s.host for s in out) == ["api.x.com", "mail.x.com"]
+
+
+async def test_ct_uses_short_timeouts(fakes, monkeypatch):
+    cfg, _ = fakes
+    seen = {}
+
+    async def spy_ct(kw, c):
+        seen["pg"], seen["retries"] = c.crtsh_pg_timeout_s, c.retry_attempts
+        return SourceResult([], SourceHit("crtsh", 0))
+
+    monkeypatch.setattr(subdomains, "crtsh_discover", spy_ct)
+    await subdomains.enumerate_subdomains("x.com", cfg)
+    assert seen["pg"] == subdomains._CT_PG_TIMEOUT_S < cfg.crtsh_pg_timeout_s
+    assert seen["retries"] == 1
+    assert cfg.crtsh_pg_timeout_s == 25  # caller's cfg untouched
+
+
+async def test_slow_ct_is_bounded_and_does_not_block_others(fakes, monkeypatch):
+    cfg, _ = fakes
+    monkeypatch.setattr(subdomains, "_CT_TOTAL_TIMEOUT_S", 0.05)
+
+    async def hang_ct(kw, c):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(subdomains, "crtsh_discover", hang_ct)
+    out = await asyncio.wait_for(subdomains.enumerate_subdomains("x.com", cfg), 5)
+    assert sorted(s.host for s in out) == ["api.x.com", "mail.x.com"]  # otx + brute survive
+
+
+async def test_sources_run_concurrently(fakes, monkeypatch):
+    cfg, _ = fakes
+    started, gate = [], asyncio.Event()
+
+    async def slow(name, ret):
+        started.append(name)
+        if len(started) == 3:
+            gate.set()
+        await asyncio.wait_for(gate.wait(), 2)  # deadlocks (-> timeout) if sequential
+        return ret
+
+    async def ct(kw, c):
+        await slow("ct", None)
+        return SourceResult([Candidate("api.x.com", "crtsh")], SourceHit("crtsh", 1))
+
+    async def otx(d, c):
+        return await slow("otx", ["api.x.com"])
+
+    async def ht(d, c):
+        return await slow("ht", [])
+
+    monkeypatch.setattr(subdomains, "crtsh_discover", ct)
+    monkeypatch.setattr(subdomains, "otx_subdomains", otx)
+    monkeypatch.setattr(subdomains, "hackertarget_subdomains", ht)
+    out = await subdomains.enumerate_subdomains("x.com", cfg)
+    assert sorted(started) == ["ct", "ht", "otx"]
+    assert "api.x.com" in [s.host for s in out]
+
+
+async def test_one_source_raising_does_not_abort(fakes, monkeypatch):
+    cfg, _ = fakes
+
+    async def bad(d, c):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(subdomains, "otx_subdomains", bad)
+    out = await subdomains.enumerate_subdomains("x.com", cfg)
+    assert sorted(s.host for s in out) == ["api.x.com", "mail.x.com"]

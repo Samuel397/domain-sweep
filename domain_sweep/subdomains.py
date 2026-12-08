@@ -8,6 +8,7 @@ order: crtsh, otx, hackertarget, subfinder, brute.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import secrets
 import shutil
 
@@ -21,6 +22,9 @@ from domain_sweep.verify import resolve_dns
 
 _SUBFINDER_TIMEOUT_S = 120
 _WILDCARD_PROBES = 2
+# CT-per-domain is best-effort enrichment: never let a slow crt.sh dominate enum.
+_CT_PG_TIMEOUT_S = 4.0
+_CT_TOTAL_TIMEOUT_S = 10.0
 
 
 def _under(domain: str, host: str) -> str | None:
@@ -29,9 +33,10 @@ def _under(domain: str, host: str) -> str | None:
 
 
 async def _ct(domain: str, cfg: Config) -> list[str]:
+    fast = dataclasses.replace(cfg, crtsh_pg_timeout_s=_CT_PG_TIMEOUT_S, retry_attempts=1)
     try:
-        res = await crtsh_discover("." + domain, cfg)
-    except Exception:
+        res = await asyncio.wait_for(crtsh_discover("." + domain, fast), _CT_TOTAL_TIMEOUT_S)
+    except Exception:  # includes TimeoutError: enrichment only, never fatal
         return []
     return [c.host for c in res.candidates]
 
@@ -67,12 +72,14 @@ async def enumerate_subdomains(
     domain: str, cfg: Config, *, use_subfinder: bool = False
 ) -> list[Subdomain]:
     domain = domain.strip().lower().rstrip(".")
-    ct, otx, ht = await asyncio.gather(
-        _ct(domain, cfg), otx_subdomains(domain, cfg), hackertarget_subdomains(domain, cfg)
-    )
-    groups = [("crtsh", ct), ("otx", otx), ("hackertarget", ht)]
+    tasks = [_ct(domain, cfg), otx_subdomains(domain, cfg), hackertarget_subdomains(domain, cfg)]
+    names = ["crtsh", "otx", "hackertarget"]
     if use_subfinder and shutil.which("subfinder"):
-        groups.append(("subfinder", await _subfinder(domain)))
+        tasks.append(_subfinder(domain))
+        names.append("subfinder")
+    # All sources run concurrently; a failing one yields [] and never aborts the rest.
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    groups = [(n, [] if isinstance(r, BaseException) else r) for n, r in zip(names, results)]
     groups.append(("brute", _brute(domain, cfg)))
 
     first: dict[str, str] = {}

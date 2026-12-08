@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from domain_sweep.models import DiscoveryResult, Subdomain
+from domain_sweep.models import DiscoveryResult, RootDomain, Subdomain
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs(
@@ -47,22 +47,31 @@ def init_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def save_discovery(conn: sqlite3.Connection, result: DiscoveryResult) -> int:
+def create_run(conn: sqlite3.Connection, keyword: str, scope: str | None = None,
+               status: str = "done") -> int:
     now = _now()
     cur = conn.execute(
         "INSERT INTO runs(keyword, scope, started_at, finished_at, status) VALUES (?,?,?,?,?)",
-        (result.keyword, result.scope, now, now, "done"),
+        (keyword, scope, now, now, status),
     )
-    run_id = cur.lastrowid
+    return cur.lastrowid
+
+
+def add_domain(conn: sqlite3.Connection, run_id: int, r: RootDomain) -> None:
+    reg = r.registration.registered
+    conn.execute(
+        "INSERT INTO domains(run_id, domain, registered, via, resolves, sources, dns) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (run_id, r.domain, None if reg is None else int(reg), r.registration.via,
+         int(r.dns.resolves), json.dumps(r.sources),
+         json.dumps({"a": r.dns.a, "aaaa": r.dns.aaaa, "ns": r.dns.ns, "mx": r.dns.mx})),
+    )
+
+
+def save_discovery(conn: sqlite3.Connection, result: DiscoveryResult) -> int:
+    run_id = create_run(conn, result.keyword, result.scope)
     for r in result.roots:
-        reg = r.registration.registered
-        conn.execute(
-            "INSERT INTO domains(run_id, domain, registered, via, resolves, sources, dns) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (run_id, r.domain, None if reg is None else int(reg), r.registration.via,
-             int(r.dns.resolves), json.dumps(r.sources),
-             json.dumps({"a": r.dns.a, "aaaa": r.dns.aaaa, "ns": r.dns.ns, "mx": r.dns.mx})),
-        )
+        add_domain(conn, run_id, r)
     for h in result.hits:
         conn.execute(
             "INSERT INTO source_hits(run_id, source, count, truncated, error) VALUES (?,?,?,?,?)",

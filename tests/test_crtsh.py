@@ -9,6 +9,11 @@ from domain_sweep.sources.crtsh import CrtShHttp, CrtShPostgres, crtsh_discover
 cfg = Config(retry_attempts=1)
 
 
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
+    monkeypatch.setattr(crtsh, "_HTTP_5XX_BASE_DELAY_S", 0)
+
+
 class FakeCursor:
     def __init__(self, rows):
         self._rows = rows
@@ -152,3 +157,58 @@ async def test_http_non_dict_items_ignored(monkeypatch):
     _http(monkeypatch, lambda req: httpx.Response(200, json=["a", {"name_value": "q.x.com"}]))
     res = await CrtShHttp(cfg).discover("x")
     assert [c.host for c in res.candidates] == ["q.x.com"]
+
+
+@pytest.mark.parametrize("code", [502, 503, 504])
+async def test_http_5xx_retried_then_errored_truncated(fake_pg, monkeypatch, code):
+    fake_pg.raise_timeout = True
+    n = {"c": 0}
+
+    def handler(req):
+        n["c"] += 1
+        return httpx.Response(code)
+
+    _http(monkeypatch, handler)
+    res = await crtsh_discover("kw", cfg)
+    assert n["c"] == crtsh._HTTP_5XX_ATTEMPTS == 3
+    assert res.candidates == [] and res.hit.truncated is True and str(code) in res.hit.error
+
+
+async def test_http_5xx_recovers_on_retry(monkeypatch):
+    n = {"c": 0}
+
+    def handler(req):
+        n["c"] += 1
+        if n["c"] < 3:
+            return httpx.Response(503)
+        return httpx.Response(200, json=[{"name_value": "a.x.com"}])
+
+    _http(monkeypatch, handler)
+    res = await CrtShHttp(cfg).discover("x")
+    assert n["c"] == 3
+    assert [c.host for c in res.candidates] == ["a.x.com"] and res.hit.truncated is False
+
+
+async def test_http_non_transient_status_not_retried(fake_pg, monkeypatch):
+    fake_pg.raise_timeout = True
+    n = {"c": 0}
+
+    def handler(req):
+        n["c"] += 1
+        return httpx.Response(500)
+
+    _http(monkeypatch, handler)
+    res = await crtsh_discover("kw", cfg)
+    assert n["c"] == 1 and res.hit.truncated is True and res.hit.error
+
+
+async def test_http_empty_200_not_retried(monkeypatch):
+    n = {"c": 0}
+
+    def handler(req):
+        n["c"] += 1
+        return httpx.Response(200, json=[])
+
+    _http(monkeypatch, handler)
+    res = await CrtShHttp(cfg).discover("x")
+    assert n["c"] == 1 and res.candidates == []

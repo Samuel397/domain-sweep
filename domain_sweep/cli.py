@@ -8,11 +8,12 @@ import click
 
 from domain_sweep import store
 from domain_sweep.config import Config, load_config
-from domain_sweep.models import DiscoveryResult, SourceResult
+from domain_sweep.models import DiscoveryResult, RootDomain, SourceResult
 from domain_sweep.pipeline import discover_domains
 from domain_sweep.sources.crtsh import crtsh_discover
 from domain_sweep.sources.dnstwist_gen import DnstwistGen
 from domain_sweep.subdomains import enumerate_subdomains
+from domain_sweep.verify import check_registration, resolve_dns
 
 
 class _CrtshSource:
@@ -91,7 +92,7 @@ def discover(keyword, scope, db, sources, out, out_path):
 @main.command("enum")
 @click.argument("domain")
 @click.option("--db", "db", type=click.Path(path_type=Path), default=None)
-@click.option("--run-id", type=int, default=None, help="Run to attach to (default: latest).")
+@click.option("--run-id", type=int, default=None, help="Attach to this existing run (DOMAIN must be in it). Default: new standalone run.")
 @click.option("--subfinder", is_flag=True)
 @click.option("--wordlist", type=click.Path(path_type=Path), default=None)
 def enum_cmd(domain, db, run_id, subfinder, wordlist):
@@ -102,12 +103,21 @@ def enum_cmd(domain, db, run_id, subfinder, wordlist):
     if wordlist is not None:
         cfg.subdomain_wordlist = wordlist
     conn = store.init_db(cfg.db_path)
-    if run_id is None:
-        row = conn.execute("SELECT MAX(id) FROM runs").fetchone()
-        run_id = row[0]
-        if run_id is None:
-            raise click.UsageError("no runs in db; run `discover` first or pass --run-id")
+    domain = domain.strip().lower().rstrip(".")
+    standalone = run_id is None
+    root = None
+    if standalone:
+        # No --run-id: DOMAIN is the explicit target; give it its own fresh run.
+        async def _probe_root():
+            return await asyncio.gather(check_registration(domain), resolve_dns(domain))
+
+        reg, dns = asyncio.run(_probe_root())
+        root = RootDomain(domain, ["manual"], reg, dns)
     subs = asyncio.run(enumerate_subdomains(domain, cfg, use_subfinder=subfinder))
+    if standalone:
+        run_id = store.create_run(conn, domain, cfg.scope)
+        store.add_domain(conn, run_id, root)
+        conn.commit()
     try:
         store.save_subdomains(conn, run_id, domain, subs)
     except KeyError:

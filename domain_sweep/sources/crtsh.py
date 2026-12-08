@@ -16,6 +16,13 @@ _CONNINFO = "host=crt.sh port=5432 dbname=certwatch user=guest"
 _QUERY = "SELECT DISTINCT name_value FROM certificate_and_identities WHERE name_value ILIKE %s"
 _PG_RETRY = (psycopg.OperationalError, OSError)
 _HTTP_RETRY = (httpx.TransportError,)
+_TRANSIENT_5XX = (502, 503, 504)
+_HTTP_5XX_ATTEMPTS = 3
+_HTTP_5XX_BASE_DELAY_S = 0.5  # backoff 0.5s, 1s => <= 1.5s added when fully down
+
+
+class _Transient5xx(httpx.HTTPStatusError):
+    """crt.sh 502/503/504: retried a bounded number of times, then surfaces as HTTPStatusError."""
 
 _limiter: HostLimiter | None = None
 
@@ -98,10 +105,22 @@ class CrtShHttp:
         self.cfg = cfg
 
     async def _fetch(self, keyword: str):
+        return await with_retry(
+            lambda: self._fetch_once(keyword),
+            attempts=_HTTP_5XX_ATTEMPTS,
+            base_delay=_HTTP_5XX_BASE_DELAY_S,
+            retry_on=(_Transient5xx,),
+        )
+
+    async def _fetch_once(self, keyword: str):
         async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             resp = await client.get(
                 "https://crt.sh/", params={"q": f"%{keyword}%", "output": "json"}
             )
+            if resp.status_code in _TRANSIENT_5XX:
+                raise _Transient5xx(
+                    f"crt.sh HTTP {resp.status_code}", request=resp.request, response=resp
+                )
             resp.raise_for_status()
             return resp.json()
 
