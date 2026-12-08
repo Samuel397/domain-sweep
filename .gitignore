@@ -18,7 +18,8 @@ build/
 *.key
 *.pem
 *.token
-*secret*
-*apikey*
-*api_key*
 *.credentials
+secrets.json
+secrets.yaml
+secrets.yml
+.secrets
