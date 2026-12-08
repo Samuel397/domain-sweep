@@ -11,6 +11,14 @@ build/
 # SDD scratch workspace (git-ignored)
 .superpowers/
 
-# Dados locais / segredos
+# Dados locais / segredos (NUNCA versionar chaves de API)
 *.db
 .env
+.env.*
+*.key
+*.pem
+*.token
+*secret*
+*apikey*
+*api_key*
+*.credentials
