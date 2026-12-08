@@ -1,0 +1,119 @@
+"""CLI: `discover` (motor 1, passive) and `enum` (motor 2, active, explicit domain only)."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import click
+
+from domain_sweep import store
+from domain_sweep.config import Config, load_config
+from domain_sweep.models import DiscoveryResult, SourceResult
+from domain_sweep.pipeline import discover_domains
+from domain_sweep.sources.crtsh import crtsh_discover
+from domain_sweep.sources.dnstwist_gen import DnstwistGen
+from domain_sweep.subdomains import enumerate_subdomains
+
+
+class _CrtshSource:
+    """Adapter: crtsh_discover is a function; the pipeline wants a DiscoverySource."""
+
+    name = "crtsh"
+
+    def __init__(self, cfg: Config) -> None:
+        self._cfg = cfg
+
+    async def discover(self, keyword: str) -> SourceResult:
+        return await crtsh_discover(keyword, self._cfg)
+
+
+def _build_sources(cfg: Config) -> list:
+    available = {"crtsh": _CrtshSource(cfg), "dnstwist": DnstwistGen(cfg)}
+    if not cfg.enabled_sources:
+        return list(available.values())
+    unknown = [n for n in cfg.enabled_sources if n not in available]
+    if unknown:
+        raise click.UsageError(f"unknown source(s): {', '.join(unknown)}")
+    return [available[n] for n in cfg.enabled_sources]
+
+
+def _summary(result: DiscoveryResult) -> None:
+    click.echo(f"{'DOMAIN':40} {'REGISTERED':11} {'DNS':5} SOURCES")
+    for r in result.roots:
+        reg = {True: "yes", False: "no", None: "?"}[r.registration.registered]
+        click.echo(f"{r.domain:40} {reg:11} {'yes' if r.dns.resolves else 'no':5} {','.join(r.sources)}")
+    click.echo(f"{len(result.roots)} root domain(s)")
+    for h in result.hits:
+        if h.error:
+            click.echo(f"source {h.source}: ERROR {h.error}", err=True)
+    truncated = [h.source for h in result.hits if h.truncated]
+    if truncated:
+        click.secho(
+            "\n*** RESULTADO TRUNCADO / INCOMPLETO *** "
+            f"fonte(s): {', '.join(truncated)}. Pode haver dominios nao listados.",
+            fg="red", bold=True,
+        )
+
+
+@click.group()
+def main() -> None:
+    """domain-sweep: descoberta de dominios e enumeracao de subdominios."""
+
+
+@main.command()
+@click.argument("keyword")
+@click.option("--scope", default=None, help="Advisory scope text (logged, not a filter).")
+@click.option("--db", "db", type=click.Path(path_type=Path), default=None)
+@click.option("--sources", default=None, help="Comma-separated source names.")
+@click.option("--out", "out", type=click.Choice(["csv", "json"]), default=None)
+@click.option("--out-path", type=click.Path(path_type=Path), default=None)
+def discover(keyword, scope, db, sources, out, out_path):
+    """Passive discovery (motor 1). Never enumerates subdomains."""
+    cfg = load_config()
+    if scope is not None:
+        cfg.scope = scope
+    if db is not None:
+        cfg.db_path = db
+    if sources:
+        cfg.enabled_sources = [s.strip() for s in sources.split(",") if s.strip()]
+    srcs = _build_sources(cfg)
+    result = asyncio.run(discover_domains(keyword, srcs, cfg))
+    conn = store.init_db(cfg.db_path)
+    run_id = store.save_discovery(conn, result)
+    if out:
+        path = out_path or Path(f"domain_sweep_run{run_id}.{out}")
+        (store.export_csv if out == "csv" else store.export_json)(conn, run_id, path)
+        click.echo(f"exported to {path}")
+    click.echo(f"run {run_id} saved to {cfg.db_path}")
+    _summary(result)
+
+
+@main.command("enum")
+@click.argument("domain")
+@click.option("--db", "db", type=click.Path(path_type=Path), default=None)
+@click.option("--run-id", type=int, default=None, help="Run to attach to (default: latest).")
+@click.option("--subfinder", is_flag=True)
+@click.option("--wordlist", type=click.Path(path_type=Path), default=None)
+def enum_cmd(domain, db, run_id, subfinder, wordlist):
+    """Active subdomain enumeration (motor 2) for ONE explicit DOMAIN."""
+    cfg = load_config()
+    if db is not None:
+        cfg.db_path = db
+    if wordlist is not None:
+        cfg.subdomain_wordlist = wordlist
+    conn = store.init_db(cfg.db_path)
+    if run_id is None:
+        row = conn.execute("SELECT MAX(id) FROM runs").fetchone()
+        run_id = row[0]
+        if run_id is None:
+            raise click.UsageError("no runs in db; run `discover` first or pass --run-id")
+    subs = asyncio.run(enumerate_subdomains(domain, cfg, use_subfinder=subfinder))
+    try:
+        store.save_subdomains(conn, run_id, domain, subs)
+    except KeyError:
+        raise click.UsageError(
+            f"domain {domain} is not in run {run_id}; run `discover` first or check --run-id"
+        )
+    click.echo(f"{len(subs)} subdomain(s) for {domain} saved to run {run_id}")
+    for s in subs:
+        click.echo(f"{s.host:40} {','.join(s.ips)}  [{s.source}]")

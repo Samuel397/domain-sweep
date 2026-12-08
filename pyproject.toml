@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "domain-sweep"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx",
+    "dnspython",
+    "dnstwist",
+    "whoisit",
+    "asyncwhois",
+    "tldextract",
+    "psycopg[binary]",
+    "click",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+domain-sweep = "domain_sweep.cli:main"
+
+[tool.setuptools]
+packages = ["domain_sweep"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+addopts = "-m 'not integration'"
+testpaths = ["tests"]
+markers = ["integration: tests that hit the network or real services"]
