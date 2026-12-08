@@ -12,6 +12,7 @@ from domain_sweep.models import DiscoveryResult, RootDomain, SourceResult
 from domain_sweep.pipeline import discover_domains
 from domain_sweep.sources.crtsh import crtsh_discover
 from domain_sweep.sources.dnstwist_gen import DnstwistGen
+from domain_sweep.sources.whoisxml import WhoisxmlDiscovery
 from domain_sweep.subdomains import enumerate_subdomains
 from domain_sweep.verify import check_registration, resolve_dns
 
@@ -29,9 +30,17 @@ class _CrtshSource:
 
 
 def _build_sources(cfg: Config) -> list:
-    available = {"crtsh": _CrtshSource(cfg), "dnstwist": DnstwistGen(cfg)}
+    available = {
+        "crtsh": _CrtshSource(cfg),
+        "dnstwist": DnstwistGen(cfg),
+        "whoisxml": WhoisxmlDiscovery(cfg),
+    }
     if not cfg.enabled_sources:
-        return list(available.values())
+        # Free sources are the default; whoisxml is paid/opt-in -> only auto-on with a key.
+        default = [available["crtsh"], available["dnstwist"]]
+        if cfg.whoisxml_api_key:
+            default.append(available["whoisxml"])
+        return default
     unknown = [n for n in cfg.enabled_sources if n not in available]
     if unknown:
         raise click.UsageError(f"unknown source(s): {', '.join(unknown)}")

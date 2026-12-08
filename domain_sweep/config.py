@@ -23,6 +23,8 @@ class Config:
     enabled_sources: list[str] = field(default_factory=list)
     db_path: Path = Path("domain_sweep.db")
     scope: str | None = None
+    whoisxml_api_key: str | None = None
+    whoisxml_max_pages: int = 3
 
 
 def _coerce(tp, value):
