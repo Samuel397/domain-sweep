@@ -13,6 +13,7 @@ from domain_sweep.models import DiscoveryResult, RootDomain, SourceResult
 from domain_sweep.normalize import to_registrable
 from domain_sweep.pipeline import discover_domains
 from domain_sweep.ratelimit import HostLimiter
+from domain_sweep.salesforce import SF_PATHS, SF_SANDBOXES, SfHit, probe_salesforce
 from domain_sweep.sources.crtsh import crtsh_discover
 from domain_sweep.sources.dnstwist_gen import DnstwistGen
 from domain_sweep.sources.whoisxml import WhoisxmlDiscovery, whoisxml_subdomains
@@ -184,4 +185,65 @@ def subsearch_cmd(keyword, out, out_path):
             json.dumps({"keyword": keyword, "hosts": rows}, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        click.echo(f"exported to {path}")
+
+
+@main.command("sfrecon")
+@click.argument("brands", nargs=-1)
+@click.option("--targets", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="File with one brand/label per line (blank lines and # comments ignored).")
+@click.option("--sandboxes", default=",".join(SF_SANDBOXES), show_default=True)
+@click.option("--paths", default="/", show_default=True,
+              help=f"Extra paths used to classify live portals (e.g. {','.join(SF_PATHS)}).")
+@click.option("--out", "out", type=click.Choice(["json", "csv"]), default=None)
+@click.option("--out-path", type=click.Path(path_type=Path), default=None)
+def sfrecon_cmd(brands, targets, sandboxes, paths, out, out_path):
+    """Discover live Salesforce Experience Cloud / Sites portals for BRANDS.
+
+    For AUTHORIZED targets only (your own clients). Probes Salesforce's public portal
+    endpoints (*.my.site.com and *.sandbox.my.site.com) over HTTP, keeping only live
+    portals (learned against a non-existent-label baseline). Rate-limited.
+    """
+    names = [b.strip() for b in brands if b.strip()]
+    if targets is not None:
+        for line in targets.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                names.append(line)
+    if not names:
+        raise click.UsageError("no brands given (pass BRANDS and/or --targets FILE)")
+    cfg = load_config()
+    sbs = [s.strip() for s in sandboxes.split(",") if s.strip()]
+    pths = [p.strip() for p in paths.split(",") if p.strip()] or ["/"]
+    hits = asyncio.run(probe_salesforce(names, cfg, sandboxes=sbs, paths=pths))
+    live = [h for h in hits if h.live]
+    click.echo(f"{'BRAND':24} {'KIND':14} {'STATUS':6} {'URL':52} TITLE")
+    for h in live:
+        click.echo(f"{h.brand:24} {h.kind:14} {h.status!s:6} {h.url:52} {h.title or ''}")
+        for su in h.site_urls:
+            click.echo(f"  site: {su}")
+    click.echo(f"{len(live)} live portal(s) of {len(hits)} probed")
+    if any(h.site_urls for h in live):
+        click.echo("\n(Experience-site URLs above = targets for an authorized guest-exposure")
+        click.echo("audit, e.g. google/aura-inspector, within your engagement scope.)")
+    errs = sum(1 for h in hits if h.status is None)
+    if errs:
+        click.secho(f"{errs} probe(s) failed (timeout/transport); result may be incomplete.",
+                    fg="red", err=True)
+    if out:
+        import csv
+        import dataclasses
+        from dataclasses import asdict
+        path = out_path or Path(f"sfrecon.{out}")
+        rows = [asdict(h) for h in live]
+        if out == "csv":
+            for r in rows:
+                r["site_urls"] = ";".join(r["site_urls"])
+        if out == "json":
+            path.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
+        else:
+            with path.open("w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=[f.name for f in dataclasses.fields(SfHit)])
+                w.writeheader()
+                w.writerows(rows)
         click.echo(f"exported to {path}")
